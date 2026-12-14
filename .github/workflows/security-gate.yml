@@ -113,10 +113,12 @@ jobs:
       - name: Install Gitleaks
         if: steps.cache-gitleaks.outputs.cache-hit != 'true'
         run: |
-          curl -sSfL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          # keep the release's file name: the checksum list is matched by name
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
           curl -sSfL -o checksums.txt "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
           sha256sum --ignore-missing -c checksums.txt
-          tar -xzf gitleaks.tar.gz gitleaks
+          tar -xzf "$archive" gitleaks
           chmod +x gitleaks
 
       - name: Verify Gitleaks
