@@ -1,22 +1,73 @@
 # Security gate for this application. Copy to .github/workflows/security-gate.yml.
-# Needs repository secrets NVD_API_KEY and GATE_REPO_TOKEN (read access to securitygate-cicd).
-# Optional repository variables: GATE_REF (branch of securitygate-cicd, default branch if unset)
-# and DEPLOYMENT_CONTEXT (internet-facing or internal, default internet-facing).
+# Needs repository secrets:
+#   GATE_REPO_TOKEN  read access to thanhhuyenn24/securitygate-cicd
+#   NVD_API_KEY      NVD API key (Layer 2 CVSS lookups; avoids low rate limit)
+#   HF_TOKEN         Hugging Face read token for the private model repo (Layer 1)
+# Optional repository variables:
+#   GATE_REF            branch of securitygate-cicd to use (default branch if unset)
+#   DEPLOYMENT_CONTEXT  internet-facing (default) or internal
+#   MODEL_REVISION      pin the CodeBERT model commit (defaults to the one baked into predict.py)
+#   MODEL_SUBFOLDER     subfolder of the model repo to load (default "final": the production
+#                        model trained on all 53,708 samples; "fold{N}" are 5-fold CV checkpoints)
+#
+# Layout: Layer 1 (secrets) and Layer 2 (dependency CVE) run as independent parallel
+# jobs — they don't depend on each other's output, only `gate` needs both. Wall-clock
+# time is therefore ~max(layer1, layer2) + gate overhead instead of layer1 + layer2.
+#
+# The gate job also writes security-gate-report.html (one self-contained file, secrets masked)
+# and provenance.json (run id, run URL, commits) into the security-gate-reports artifact, next to
+# the raw Layer 2 files. With the workflow_dispatch input compare_tools, it additionally runs
+# Grype, Trivy and npm audit on the same checkout for that report; their results never change the
+# decision.
+#
+# Artifacts of a public repository can be downloaded by any signed-in GitHub user, so gitleaks.json
+# and the Layer 1 report, which hold the matched secrets, never leave the secrets-scan job: only
+# the masked copy (layer1-masked.json) is uploaded.
 name: security-gate
 
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      fault:
+        description: "Test only: point a signal source of Layer 2 to an unreachable address"
+        type: choice
+        options: [none, nvd, epss, kev, all]
+        default: none
+      cache_mode:
+        description: "cold: the signal cache always misses; warm: one cache per day"
+        type: choice
+        options: [warm, cold]
+        default: warm
+      compare_tools:
+        description: "Also run Grype, Trivy and npm audit and add them to the HTML report"
+        type: boolean
+        default: false
+      context:
+        description: "Deployment context of this run; variable: use the repository variable"
+        type: choice
+        options: [variable, internet-facing, internal]
+        default: variable
 
 permissions:
-  contents: read
+  contents: read   # job-level `permissions:` below narrows/extends this per job
 
 env:
   OSV_SCANNER_VERSION: "2.6.0"
-  DEPLOYMENT_CONTEXT: ${{ vars.DEPLOYMENT_CONTEXT || 'internet-facing' }}
+  GITLEAKS_VERSION: "8.21.2"
+  GRYPE_VERSION: "0.122.1"   # the versions of the tool comparison (PREREG D3)
+  TRIVY_VERSION: "0.77.0"
+  DEPLOYMENT_CONTEXT: ${{ (inputs.context != 'variable' && inputs.context) || vars.DEPLOYMENT_CONTEXT || 'internet-facing' }}
+  MODEL_REVISION: ${{ vars.MODEL_REVISION || 'f0e541ae85af2cda85de525cbe36bc34f12854a9' }}
+  MODEL_SUBFOLDER: ${{ vars.MODEL_SUBFOLDER || 'final' }}
+
+concurrency:
+  group: security-gate-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  gate:
+  # ---- Layer 1: secret scanning + context-aware classification ----
+  secrets-scan:
     runs-on: ubuntu-24.04  # pinned: ubuntu-latest moves to Ubuntu 26 on 2026-10-19
     steps:
       - name: Check out application
@@ -31,6 +82,224 @@ jobs:
           ref: ${{ vars.GATE_REF }}
           token: ${{ secrets.GATE_REPO_TOKEN }}
           path: securitygate
+          sparse-checkout: |
+            layer1-nlp
+            gate-decision
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: securitygate/layer1-nlp/requirements-inference.txt
+
+      - name: Install gate dependencies
+        run: pip install -r securitygate/layer1-nlp/requirements-inference.txt
+
+      # Cache the model by revision so only the first run per cache generation downloads it (~500 MB).
+      - name: Cache CodeBERT model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-codebert-secret-${{ env.MODEL_REVISION }}
+
+      - name: Cache Gitleaks binary
+        id: cache-gitleaks
+        uses: actions/cache@v4
+        with:
+          path: gitleaks
+          key: gitleaks-${{ env.GITLEAKS_VERSION }}-linux_x64
+
+      - name: Install Gitleaks
+        if: steps.cache-gitleaks.outputs.cache-hit != 'true'
+        run: |
+          # keep the release's file name: the checksum list is matched by name
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          curl -sSfL -o checksums.txt "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          sha256sum --ignore-missing -c checksums.txt
+          tar -xzf "$archive" gitleaks
+          chmod +x gitleaks
+
+      - name: Verify Gitleaks
+        run: ./gitleaks version
+
+      - name: Scan secrets (Gitleaks)
+        run: |
+          start=$(date +%s.%N)
+          set +e
+          ./gitleaks detect --source app --no-git --report-format json --report-path gitleaks.json
+          status=$?
+          set -e
+          echo "{\"gitleaks_s\": $(echo "$(date +%s.%N) - $start" | bc | sed 's/^\./0./')}" > gitleaks-timing.json
+          # 0 = no leaks, 1 = leaks found (expected); >1 means Gitleaks itself failed
+          if [ "$status" -gt 1 ]; then
+            echo "Gitleaks failed with exit code $status"
+            exit "$status"
+          fi
+
+      - name: Classify secrets (Layer 1)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: >-
+          python securitygate/layer1-nlp/src/predict.py gitleaks.json
+          --source app
+          --revision "$MODEL_REVISION"
+          --subfolder "$MODEL_SUBFOLDER"
+          --output secret-report.json
+
+      - name: Mask the secret report
+        run: python securitygate/gate-decision/mask_secret_report.py secret-report.json --output layer1-masked.json
+
+      # Never add gitleaks.json or secret-report.json here: they hold the secrets in clear text.
+      - name: Upload masked secret report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: layer1-masked-report
+          path: |
+            layer1-masked.json
+            gitleaks-timing.json
+          if-no-files-found: ignore
+
+  # ---- Layer 2: dependency CVE risk scoring ----
+  deps-scan:
+    runs-on: ubuntu-24.04
+    env:
+      # NVD / EPSS answers per CVE. No cache during fault injection: it would hide the fault.
+      SECURITYGATE_CACHE_DIR: ${{ (inputs.fault || 'none') == 'none' && format('{0}/signal-cache', github.workspace) || '' }}
+      SECURITYGATE_CACHE_MODE: ${{ inputs.cache_mode || 'warm' }}
+      SECURITYGATE_FAULT: ${{ inputs.fault || 'none' }}
+    steps:
+      - name: Start the job timer
+        run: echo "SECURITYGATE_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Check out application
+        uses: actions/checkout@v6
+        with:
+          path: app
+
+      - name: Check out security gate
+        uses: actions/checkout@v6
+        with:
+          repository: thanhhuyenn24/securitygate-cicd
+          ref: ${{ vars.GATE_REF }}
+          token: ${{ secrets.GATE_REPO_TOKEN }}
+          path: securitygate
+          sparse-checkout: |
+            layer2-risk-engine
+            gate-decision
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: securitygate/layer2-risk-engine/requirements.txt
+
+      - name: Install gate dependencies
+        run: pip install -r securitygate/layer2-risk-engine/requirements.txt
+
+      - name: Cache OSV-Scanner binary
+        id: cache-osv
+        uses: actions/cache@v4
+        with:
+          path: osv-scanner
+          key: osv-scanner-${{ env.OSV_SCANNER_VERSION }}-linux_amd64
+
+      - name: Install OSV-Scanner
+        if: steps.cache-osv.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL -o osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          chmod +x osv-scanner
+
+      - name: Verify OSV-Scanner
+        run: ./osv-scanner --version
+
+      - name: Scan dependencies (OSV-Scanner)
+        run: |
+          start=$(date +%s.%N)
+          set +e
+          ./osv-scanner scan source -r app --format json --output osv.json
+          status=$?
+          set -e
+          echo "SECURITYGATE_SCAN_SECONDS=$(echo "$(date +%s.%N) - $start" | bc)" >> "$GITHUB_ENV"
+          # 0 = no findings, 1 = findings; 127/128 mean the scan itself failed
+          if [ "$status" -gt 1 ]; then
+            echo "OSV-Scanner failed with exit code $status"
+            exit "$status"
+          fi
+
+      # workflow_dispatch only, for testing degraded mode: nothing listens on port 9.
+      - name: Inject a signal fault
+        if: env.SECURITYGATE_FAULT != 'none'
+        run: |
+          for source in nvd epss kev; do
+            if [ "$SECURITYGATE_FAULT" = "$source" ] || [ "$SECURITYGATE_FAULT" = "all" ]; then
+              echo "SECURITYGATE_${source^^}_URL=http://127.0.0.1:9/$source" >> "$GITHUB_ENV"
+              echo "::warning::fault injection: $source points to an unreachable address"
+            fi
+          done
+
+      # warm: a run restores the newest cache of the same day, else of an earlier day, and saves its
+      # own. Answers older than cache_ttl_hours are fetched again; they only stand in (up to
+      # stale_max_days, marked "stale signal") when the source fails.
+      # cold: a key no other run has, without restore-keys, so it always misses.
+      - name: Date for the signal cache key
+        id: day
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache NVD, EPSS and KEV answers
+        if: env.SECURITYGATE_FAULT == 'none'
+        uses: actions/cache@v4
+        with:
+          path: signal-cache
+          key: signals-${{ env.SECURITYGATE_CACHE_MODE == 'cold' && 'cold' || steps.day.outputs.date }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ env.SECURITYGATE_CACHE_MODE != 'cold' && format('signals-{0}-', steps.day.outputs.date) || '' }}
+            ${{ env.SECURITYGATE_CACHE_MODE != 'cold' && 'signals-2' || '' }}
+
+      - name: Score findings (Layer 2)
+        env:
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+        run: python securitygate/layer2-risk-engine/src/osv_adapter.py osv.json --output layer2-report.json --root app --stats run-stats.json
+
+      - name: Upload dependency report
+        if: always()  # e.g. scoring step fails on an NVD outage: still keep osv.json for debugging
+        uses: actions/upload-artifact@v6
+        with:
+          name: layer2-dependency-report
+          path: |
+            osv.json
+            layer2-report.json
+            signals.json
+            run-stats.json
+          if-no-files-found: ignore
+
+  # ---- Policy Matrix: combine both layers, decide PASS/WARN/BLOCK ----
+  gate:
+    needs: [secrets-scan, deps-scan]
+    if: always()  # still need to decide/comment even if one layer step failed
+    permissions:
+      contents: read
+      pull-requests: write   # post the gate result as a PR comment
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out application
+        uses: actions/checkout@v6
+        with:
+          path: app
+
+      - name: Check out security gate
+        uses: actions/checkout@v6
+        with:
+          repository: thanhhuyenn24/securitygate-cicd
+          ref: ${{ vars.GATE_REF }}
+          token: ${{ secrets.GATE_REPO_TOKEN }}
+          path: securitygate
+          sparse-checkout: |
+            gate-decision
+            layer2-risk-engine
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -38,47 +307,160 @@ jobs:
           python-version: "3.12"
 
       - name: Install gate dependencies
-        run: pip install -r securitygate/layer2-risk-engine/requirements.txt
+        run: pip install PyYAML==6.0.3
 
-      - name: Install OSV-Scanner
-        run: |
-          curl -sSfL -o osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
-          chmod +x osv-scanner
-          ./osv-scanner --version
+      # No continue-on-error: if a layer's job failed to produce its artifact,
+      # this step fails here with a clear message instead of gate.py crashing
+      # later on a missing layer1-masked.json/layer2-report.json (gate.py always
+      # treats --secret-report as "present" once the flag is passed, regardless
+      # of whether the file actually exists).
+      - name: Download Layer 1 report
+        uses: actions/download-artifact@v6
+        with:
+          name: layer1-masked-report
 
-      - name: Scan dependencies
-        run: |
-          set +e
-          ./osv-scanner scan source -r app --format json --output osv.json
-          status=$?
-          set -e
-          # 0 = no findings, 1 = findings; 127/128 mean the scan itself failed
-          if [ "$status" -gt 1 ]; then
-            echo "OSV-Scanner failed with exit code $status"
-            exit "$status"
-          fi
-
-      - name: Score findings (Layer 2)
-        env:
-          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
-        run: python securitygate/layer2-risk-engine/src/osv_adapter.py osv.json --output layer2-report.json
+      - name: Download Layer 2 report
+        uses: actions/download-artifact@v6
+        with:
+          name: layer2-dependency-report
 
       - name: Gate decision
-        run: >-
-          python securitygate/gate-decision/gate.py layer2-report.json
-          --context "$DEPLOYMENT_CONTEXT"
-          --policy securitygate/gate-decision/policy.yaml
-          --root app
-          --summary "$GITHUB_STEP_SUMMARY"
-          --output gate-decision.json
+        id: gate
+        run: |
+          start=$(date +%s.%N)
+          set +e
+          python securitygate/gate-decision/gate.py layer2-report.json \
+            --secret-report layer1-masked.json \
+            --context "$DEPLOYMENT_CONTEXT" \
+            --policy securitygate/gate-decision/policy.yaml \
+            --root app \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --stats run-stats.json \
+            --output gate-decision.json
+          status=$?
+          set -e
+          echo "SECURITYGATE_GATE_SECONDS=$(echo "$(date +%s.%N) - $start" | bc | sed 's/^\./0./')" >> "$GITHUB_ENV"
+          exit "$status"
 
-      - name: Upload reports
+      # Optional and informative only: continue-on-error, after the decision was made.
+      - name: Compare with other tools
+        if: always() && inputs.compare_tools == true
+        continue-on-error: true
+        run: |
+          [ -f gate-decision.json ] || exit 0
+          pip install -r securitygate/layer2-risk-engine/requirements.txt
+          mkdir -p tools && cd tools
+          grype_url="https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}"
+          trivy_url="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          curl -sSfLO "$grype_url/grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
+          curl -sSfLO "$grype_url/grype_${GRYPE_VERSION}_checksums.txt"
+          curl -sSfLO "$trivy_url/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfLO "$trivy_url/trivy_${TRIVY_VERSION}_checksums.txt"
+          sha256sum --ignore-missing -c "grype_${GRYPE_VERSION}_checksums.txt"
+          sha256sum --ignore-missing -c "trivy_${TRIVY_VERSION}_checksums.txt"
+          tar -xzf "grype_${GRYPE_VERSION}_linux_amd64.tar.gz" grype
+          tar -xzf "trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" trivy
+          cd ..
+          # default settings; --scanners vuln keeps Trivy's secret scanner out of the output
+          ./tools/grype dir:app -o json=grype.json || echo "::warning::grype failed"
+          ./tools/trivy fs --scanners vuln --format json --output trivy.json app || echo "::warning::trivy failed"
+          python - <<'PY'
+          import json, os, subprocess
+
+          def out(*command):
+              return subprocess.run(command, capture_output=True, text=True).stdout
+
+          def parsed(*command):
+              try:
+                  return json.loads(out(*command))
+              except ValueError:
+                  return {}
+
+          grype = parsed("./tools/grype", "db", "status", "-o", "json")
+          trivy = parsed("./tools/trivy", "version", "--format", "json").get("VulnerabilityDB") or {}
+          env = os.environ
+          versions = {
+              "grype": {"version": env["GRYPE_VERSION"], "db": f"built {grype.get('built', 'not recorded')}"},
+              "trivy": {"version": env["TRIVY_VERSION"], "db": f"updated {trivy.get('UpdatedAt', 'not recorded')}"},
+              "npm": {"version": out("npm", "--version").strip(), "db": "live service"},
+              "osv": {"version": env["OSV_SCANNER_VERSION"], "db": "live service"}}
+          with open("versions.json", "w") as f:
+              json.dump(versions, f)
+          PY
+          python securitygate/layer2-risk-engine/src/comparison_json.py --checkout app \
+            --decision gate-decision.json --report layer2-report.json --osv osv.json \
+            --grype grype.json --trivy trivy.json --versions versions.json \
+            --npm-dir npm-audit --output tool-comparison.json
+
+      - name: Record where this run happened
+        if: always()
+        continue-on-error: true
+        run: |
+          [ -f gate-decision.json ] || exit 0
+          python securitygate/gate-decision/provenance.py --app app --gate securitygate \
+            --decision gate-decision.json --artifact security-gate-reports \
+            --output provenance.json --summary "$GITHUB_STEP_SUMMARY"
+
+      # The report describes the decision; a failure here does not change the job result.
+      - name: Build the HTML report
+        if: always()
+        continue-on-error: true
+        run: |
+          [ -f gate-decision.json ] || exit 0
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path("gitleaks-timing.json")
+          timings = json.loads(path.read_text()) if path.is_file() else {}
+          timings["gate_s"] = float(os.environ.get("SECURITYGATE_GATE_SECONDS") or 0) or None
+          Path("timings.json").write_text(json.dumps(timings))
+          PY
+          python securitygate/gate-decision/report_html.py \
+            --decision gate-decision.json --report layer2-report.json --signals signals.json \
+            --secrets layer1-masked.json --provenance provenance.json --stats run-stats.json --timings timings.json --osv osv.json \
+            --comparison tool-comparison.json \
+            --policy securitygate/gate-decision/policy.yaml \
+            --thresholds securitygate/layer2-risk-engine/configs/thresholds.yaml \
+            --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --summary "$GITHUB_STEP_SUMMARY" --output security-gate-report.html
+
+      - name: Comment result on PR
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let body = '## Security Gate\n_No report produced._';
+            try {
+              const r = JSON.parse(fs.readFileSync('gate-decision.json', 'utf8'));
+              const rows = r.findings.filter(f => f.decision !== 'PASS').slice(0, 30)
+                .map(f => `| ${f.decision} | ${f.layer} | ${f.package} | ${f.class} | ${f.reason.replace(/\|/g,'/')} |`)
+                .join('\n');
+              body = `## Security Gate: **${r.decision}**\n\n`
+                + (r.degraded ? `**Degraded:** signal unavailable: ${r.degraded.join(', ')}\n\n` : '')
+                + `Context \`${r.context}\` — BLOCK ${r.counts.BLOCK}, WARN ${r.counts.WARN}, PASS ${r.counts.PASS}\n\n`
+                + (rows ? `| Decision | Layer | Package/File | Class | Reason |\n|---|---|---|---|---|\n${rows}` : '_No BLOCK/WARN findings._');
+            } catch (e) {}
+            await github.rest.issues.createComment({
+              owner: context.repo.owner, repo: context.repo.repo,
+              issue_number: context.issue.number, body,
+            });
+
+      - name: Upload final gate decision and its inputs
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: security-gate-reports
           path: |
+            gate-decision.json
             osv.json
             layer2-report.json
-            gate-decision.json
+            signals.json
+            run-stats.json
+            security-gate-report.html
+            tool-comparison.json
+            grype.json
+            trivy.json
+            layer1-masked.json
+            provenance.json
           if-no-files-found: ignore
