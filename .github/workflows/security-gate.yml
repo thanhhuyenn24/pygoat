@@ -3,9 +3,12 @@
 #   GATE_REPO_TOKEN  read access to thanhhuyenn24/securitygate-cicd
 #   NVD_API_KEY      NVD API key (Layer 2 CVSS lookups; avoids low rate limit)
 #   HF_TOKEN         Hugging Face read token for the private model repo (Layer 1)
+#   DASHBOARD_TOKEN  optional: write access (contents) to the central dashboard repository only
 # Optional repository variables:
 #   GATE_REF            branch of securitygate-cicd to use (default branch if unset)
 #   DEPLOYMENT_CONTEXT  internet-facing (default) or internal
+#   DASHBOARD_REPO      optional: owner/name of the central dashboard repository; with DASHBOARD_TOKEN
+#                        the masked gate-decision.json and provenance.json are published there
 #   MODEL_REVISION      pin the CodeBERT model commit (defaults to the one baked into predict.py)
 #   MODEL_SUBFOLDER     subfolder of the model repo to load (default "final": the production
 #                        model trained on all 53,708 samples; "fold{N}" are 5-fold CV checkpoints)
@@ -69,11 +72,13 @@ jobs:
   # ---- Layer 1: secret scanning + context-aware classification ----
   secrets-scan:
     runs-on: ubuntu-24.04  # pinned: ubuntu-latest moves to Ubuntu 26 on 2026-10-19
+    timeout-minutes: 30
     steps:
       - name: Check out application
         uses: actions/checkout@v6
         with:
           path: app
+          persist-credentials: false
 
       - name: Check out security gate
         uses: actions/checkout@v6
@@ -82,6 +87,7 @@ jobs:
           ref: ${{ vars.GATE_REF }}
           token: ${{ secrets.GATE_REPO_TOKEN }}
           path: securitygate
+          persist-credentials: false
           sparse-checkout: |
             layer1-nlp
             gate-decision
@@ -103,21 +109,15 @@ jobs:
           path: ~/.cache/huggingface
           key: hf-codebert-secret-${{ env.MODEL_REVISION }}
 
-      - name: Cache Gitleaks binary
-        id: cache-gitleaks
-        uses: actions/cache@v4
-        with:
-          path: gitleaks
-          key: gitleaks-${{ env.GITLEAKS_VERSION }}-linux_x64
-
+      # The binary is not cached: it is downloaded and checked against the sha256 pinned here on every
+      # run, so a cache hit can never skip the check. The hash is the one in the release's own
+      # gitleaks_8.21.2_checksums.txt (fetched and compared 2026-12-27). Update it with GITLEAKS_VERSION.
       - name: Install Gitleaks
-        if: steps.cache-gitleaks.outputs.cache-hit != 'true'
         run: |
-          # keep the release's file name: the checksum list is matched by name
+          # keep the release's file name: the archive is matched by name
           archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
-          curl -sSfL -o checksums.txt "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
-          sha256sum --ignore-missing -c checksums.txt
+          echo "5bc41815076e6ed6ef8fbecc9d9b75bcae31f39029ceb55da08086315316e3ba  ${archive}" | sha256sum -c -
           tar -xzf "$archive" gitleaks
           chmod +x gitleaks
 
@@ -128,7 +128,12 @@ jobs:
         run: |
           start=$(date +%s.%N)
           set +e
-          ./gitleaks detect --source app --no-git --report-format json --report-path gitleaks.json
+          # Trusted config from the gate repo: a .gitleaks.toml, a .gitleaksignore or a gitleaks:allow
+          # comment in the scanned application must not hide a finding (flags: Gitleaks 8.21.2 README).
+          ./gitleaks detect --source app --no-git --report-format json --report-path gitleaks.json \
+            --config securitygate/gate-decision/scanner-config/gitleaks.toml \
+            --gitleaks-ignore-path securitygate/gate-decision/scanner-config/gitleaksignore \
+            --ignore-gitleaks-allow
           status=$?
           set -e
           echo "{\"gitleaks_s\": $(echo "$(date +%s.%N) - $start" | bc | sed 's/^\./0./')}" > gitleaks-timing.json
@@ -165,6 +170,7 @@ jobs:
   # ---- Layer 2: dependency CVE risk scoring ----
   deps-scan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 90   # cold NVD cache without a key: one request per CVE
     env:
       # NVD / EPSS answers per CVE. No cache during fault injection: it would hide the fault.
       SECURITYGATE_CACHE_DIR: ${{ (inputs.fault || 'none') == 'none' && format('{0}/signal-cache', github.workspace) || '' }}
@@ -178,6 +184,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           path: app
+          persist-credentials: false
 
       - name: Check out security gate
         uses: actions/checkout@v6
@@ -186,6 +193,7 @@ jobs:
           ref: ${{ vars.GATE_REF }}
           token: ${{ secrets.GATE_REPO_TOKEN }}
           path: securitygate
+          persist-credentials: false
           sparse-checkout: |
             layer2-risk-engine
             gate-decision
@@ -200,17 +208,12 @@ jobs:
       - name: Install gate dependencies
         run: pip install -r securitygate/layer2-risk-engine/requirements.txt
 
-      - name: Cache OSV-Scanner binary
-        id: cache-osv
-        uses: actions/cache@v4
-        with:
-          path: osv-scanner
-          key: osv-scanner-${{ env.OSV_SCANNER_VERSION }}-linux_amd64
-
+      # Not cached, checked on every run against the sha256 pinned here (from the release's own
+      # osv-scanner_SHA256SUMS, fetched and compared 2026-12-27). Update it with OSV_SCANNER_VERSION.
       - name: Install OSV-Scanner
-        if: steps.cache-osv.outputs.cache-hit != 'true'
         run: |
           curl -sSfL -o osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "ca69b3d3cd08f889a49dc0a383122f71cc528b83803671df5fd874d97485b108  osv-scanner" | sha256sum -c -
           chmod +x osv-scanner
 
       - name: Verify OSV-Scanner
@@ -220,12 +223,21 @@ jobs:
         run: |
           start=$(date +%s.%N)
           set +e
-          ./osv-scanner scan source -r app --format json --output osv.json
+          # --config: trusted file from the gate repo, applied to every file; an osv-scanner.toml of the
+          # scanned application (IgnoredVulns, PackageOverrides) is ignored (OSV-Scanner 2.6.0 docs).
+          # TODO unverified: whether OSV-Scanner still skips .gitignore'd paths; no documented flag found.
+          ./osv-scanner scan source -r app --format json --output osv.json \
+            --config securitygate/gate-decision/scanner-config/osv-scanner.toml
           status=$?
           set -e
           echo "SECURITYGATE_SCAN_SECONDS=$(echo "$(date +%s.%N) - $start" | bc)" >> "$GITHUB_ENV"
-          # 0 = no findings, 1 = findings; 127/128 mean the scan itself failed
-          if [ "$status" -gt 1 ]; then
+          # 0 = no findings, 1 = findings, 128 = "No packages found" (OSV-Scanner docs, Return Codes:
+          # https://google.github.io/osv-scanner/output/). That is not an error: the gate still decides,
+          # on an empty Layer 2 report that says so. 127 (general error) and anything else fail the job.
+          if [ "$status" -eq 128 ]; then
+            echo "::notice::OSV-Scanner found no packages to scan"
+            echo '{"results": [], "no_packages_found": true}' > osv.json
+          elif [ "$status" -gt 1 ]; then
             echo "OSV-Scanner failed with exit code $status"
             exit "$status"
           fi
@@ -284,11 +296,16 @@ jobs:
       contents: read
       pull-requests: write   # post the gate result as a PR comment
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # only a flag: the token itself is passed to the one step that publishes
+      DASHBOARD_ENABLED: ${{ secrets.DASHBOARD_TOKEN != '' && vars.DASHBOARD_REPO != '' }}
     steps:
       - name: Check out application
         uses: actions/checkout@v6
         with:
           path: app
+          persist-credentials: false
 
       - name: Check out security gate
         uses: actions/checkout@v6
@@ -297,6 +314,7 @@ jobs:
           ref: ${{ vars.GATE_REF }}
           token: ${{ secrets.GATE_REPO_TOKEN }}
           path: securitygate
+          persist-credentials: false
           sparse-checkout: |
             gate-decision
             layer2-risk-engine
@@ -314,7 +332,10 @@ jobs:
       # later on a missing layer1-masked.json/layer2-report.json (gate.py always
       # treats --secret-report as "present" once the flag is passed, regardless
       # of whether the file actually exists).
+      # Layer 1 may have failed before it uploaded its report: the gate then warns (policy layer1.on_error)
+      # instead of stopping. Hence continue-on-error here, and the check for the file in the gate step.
       - name: Download Layer 1 report
+        continue-on-error: true
         uses: actions/download-artifact@v6
         with:
           name: layer1-masked-report
@@ -329,8 +350,13 @@ jobs:
         run: |
           start=$(date +%s.%N)
           set +e
+          if [ -f layer1-masked.json ]; then
+            layer1=(--secret-report layer1-masked.json)
+          else
+            layer1=(--layer1-error "secrets-scan job: ${{ needs.secrets-scan.result }}, no report")
+          fi
           python securitygate/gate-decision/gate.py layer2-report.json \
-            --secret-report layer1-masked.json \
+            "${layer1[@]}" \
             --context "$DEPLOYMENT_CONTEXT" \
             --policy securitygate/gate-decision/policy.yaml \
             --root app \
@@ -415,14 +441,32 @@ jobs:
           timings["gate_s"] = float(os.environ.get("SECURITYGATE_GATE_SECONDS") or 0) or None
           Path("timings.json").write_text(json.dumps(timings))
           PY
+          secrets=(); [ -f layer1-masked.json ] && secrets=(--secrets layer1-masked.json)
           python securitygate/gate-decision/report_html.py \
             --decision gate-decision.json --report layer2-report.json --signals signals.json \
-            --secrets layer1-masked.json --provenance provenance.json --stats run-stats.json --timings timings.json --osv osv.json \
+            "${secrets[@]}" --provenance provenance.json --stats run-stats.json --timings timings.json --osv osv.json \
             --comparison tool-comparison.json \
             --policy securitygate/gate-decision/policy.yaml \
             --thresholds securitygate/layer2-risk-engine/configs/thresholds.yaml \
             --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
             --summary "$GITHUB_STEP_SUMMARY" --output security-gate-report.html
+
+      # Opt-in and informative only: sends the masked decision and the provenance (never gitleaks.json or an
+      # unmasked Layer 1 report) to the central dashboard repository. A failure here never changes the result.
+      - name: Publish to the dashboard
+        if: always() && env.DASHBOARD_ENABLED == 'true'
+        continue-on-error: true
+        env:
+          DASHBOARD_TOKEN: ${{ secrets.DASHBOARD_TOKEN }}
+          DASHBOARD_REPO: ${{ vars.DASHBOARD_REPO }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          [ -f gate-decision.json ] && [ -f provenance.json ] || exit 0
+          # Pull request runs only add a history entry; the "latest" files come from default-branch runs.
+          extra=(); [ "$EVENT_NAME" = pull_request ] && extra=(--pull-request)
+          python securitygate/gate-decision/publish_dashboard_data.py \
+            --decision gate-decision.json --provenance provenance.json \
+            --repo "$GITHUB_REPOSITORY" --target "$DASHBOARD_REPO" "${extra[@]}"
 
       - name: Comment result on PR
         if: always() && github.event_name == 'pull_request'
