@@ -30,6 +30,9 @@ name: security-gate
 
 on:
   pull_request:
+  # A push to the default branch refreshes the dashboard's "latest" for this repository.
+  push:
+    branches: [main, master]
   workflow_dispatch:
     inputs:
       fault:
