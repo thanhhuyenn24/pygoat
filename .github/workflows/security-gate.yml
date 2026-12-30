@@ -4,11 +4,13 @@
 #   NVD_API_KEY      NVD API key (Layer 2 CVSS lookups; avoids low rate limit)
 #   HF_TOKEN         Hugging Face read token for the private model repo (Layer 1)
 #   DASHBOARD_TOKEN  optional: write access (contents) to the central dashboard repository only
+#   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  optional: both set = a short Telegram message after the decision
 # Optional repository variables:
 #   GATE_REF            branch of securitygate-cicd to use (default branch if unset)
 #   DEPLOYMENT_CONTEXT  internet-facing (default) or internal
 #   DASHBOARD_REPO      optional: owner/name of the central dashboard repository; with DASHBOARD_TOKEN
 #                        the masked gate-decision.json and provenance.json are published there
+#   DASHBOARD_URL       optional: base URL of the dashboard page, used in the Telegram link
 #   MODEL_REVISION      pin the CodeBERT model commit (defaults to the one baked into predict.py)
 #   MODEL_SUBFOLDER     subfolder of the model repo to load (default "final": the production
 #                        model trained on all 53,708 samples; "fold{N}" are 5-fold CV checkpoints)
@@ -303,6 +305,7 @@ jobs:
     env:
       # only a flag: the token itself is passed to the one step that publishes
       DASHBOARD_ENABLED: ${{ secrets.DASHBOARD_TOKEN != '' && vars.DASHBOARD_REPO != '' }}
+      TELEGRAM_ENABLED: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
     steps:
       - name: Check out application
         uses: actions/checkout@v6
@@ -470,6 +473,22 @@ jobs:
           python securitygate/gate-decision/publish_dashboard_data.py \
             --decision gate-decision.json --provenance provenance.json \
             --repo "$GITHUB_REPOSITORY" --target "$DASHBOARD_REPO" "${extra[@]}"
+
+      # Opt-in and informative only: one short message with the decision and links. It carries no secret value
+      # (Layer 1 only as file:line and rule). A failure here never changes the result.
+      - name: Notify Telegram
+        if: always() && env.TELEGRAM_ENABLED == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DASHBOARD_URL: ${{ vars.DASHBOARD_URL }}
+          DASHBOARD_REPO: ${{ vars.DASHBOARD_REPO }}
+          DEPLOYMENT_CONTEXT: ${{ vars.DEPLOYMENT_CONTEXT }}
+        run: |
+          [ -f gate-decision.json ] || exit 0
+          python securitygate/gate-decision/notify_telegram.py --decision gate-decision.json
 
       - name: Comment result on PR
         if: always() && github.event_name == 'pull_request'
